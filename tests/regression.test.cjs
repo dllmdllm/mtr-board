@@ -281,7 +281,3 @@ test('transfer requests reuse station responses across refresh cycles',async()=>
   await vm.runInContext("fetchStationSchedule('EAL','ADM',undefined,TRANSFER_CACHE_MS)",c);
   assert.equal(requests,2);
 });
-
-test('GATE EXPERIMENT (M7): deliberate failure to verify the deploy gate blocks release', () => {
-  assert.fail('Deliberate failure injected for deploy-gate verification; must be reverted.');
-});
