@@ -1,5 +1,6 @@
 const FETCH_TIMEOUT_MS = 8000;
 const SCHEDULE_CACHE_MS = 8000;
+const TRANSFER_CACHE_MS = 45000;
 const CP_CACHE_MS = 30000;
 const MAX_CONCURRENT_REQUESTS = 6;
 
@@ -10,7 +11,7 @@ function cacheKey(parts) {
   return parts.join(":");
 }
 
-async function fetchJson(url, timeoutMs = FETCH_TIMEOUT_MS, signal) {
+async function fetchJson(url, timeoutMs = FETCH_TIMEOUT_MS, signal, includeMetadata = false) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (signal?.aborted) abort();
@@ -18,8 +19,12 @@ async function fetchJson(url, timeoutMs = FETCH_TIMEOUT_MS, signal) {
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, { cache: "no-store", signal: controller.signal });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
+    if (!res.ok) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
+    const responseAt = Date.now();
+    const data = await res.json();
+    return includeMetadata
+      ? { data, responseAt, fetchedAt: Date.now(), httpDate: res.headers?.get("Date") }
+      : data;
   } finally {
     clearTimeout(timeout);
     signal?.removeEventListener("abort", abort);
@@ -41,31 +46,31 @@ function writeCache(cache, key, value) {
   return value;
 }
 
-async function fetchStationSchedule(line, code, signal) {
+async function fetchStationSchedule(line, code, signal, cacheMs = SCHEDULE_CACHE_MS) {
   const key = cacheKey(["schedule", line, code]);
-  const cached = readCache(scheduleCache, key, SCHEDULE_CACHE_MS);
-  if (cached) return cached;
+  const cached = readCache(scheduleCache, key, cacheMs);
+  if (cached) return { ...cached, fromCache: true };
 
   const url = `${API_BASE}?line=${line}&sta=${code}&lang=TC`;
-  const data = await fetchJson(url, FETCH_TIMEOUT_MS, signal);
+  const data = await fetchJson(url, FETCH_TIMEOUT_MS, signal, true);
   return writeCache(scheduleCache, key, data);
 }
 
 async function fetchCachedJson(url, ttlMs = CP_CACHE_MS, signal) {
   const cached = readCache(jsonCache, url, ttlMs);
   if (cached) return cached;
-  const data = await fetchJson(url, FETCH_TIMEOUT_MS, signal);
+  const data = await fetchJson(url, FETCH_TIMEOUT_MS, signal, true);
   return writeCache(jsonCache, url, data);
 }
 
 async function fetchControlPointQueues(signal) {
   const proxyResident = `${CP_PROXY_BASE}?target=${encodeURIComponent(CP_RESIDENT_URL)}`;
   const proxyVisitor = `${CP_PROXY_BASE}?target=${encodeURIComponent(CP_VISITOR_URL)}`;
-  const [residentData, visitorData] = await Promise.all([
+  const [resident, visitor] = await Promise.all([
     fetchCachedJson(proxyResident, CP_CACHE_MS, signal).catch(() => null),
     fetchCachedJson(proxyVisitor, CP_CACHE_MS, signal).catch(() => null)
   ]);
-  return { residentData, visitorData };
+  return { resident, visitor };
 }
 
 async function runLimited(items, worker, limit = MAX_CONCURRENT_REQUESTS) {

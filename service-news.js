@@ -75,7 +75,9 @@ function renderServiceNews() {
   const list = document.getElementById("service-notices");
   if (!summary || !list) return;
   list.replaceChildren();
-  if (serviceNews.kind !== "ready" || Date.now() - serviceNews.checkedAt > NEWS_STALE_MS) {
+  const fresh = serviceNews.checkedAt !== null && Date.now() - serviceNews.checkedAt <= NEWS_STALE_MS;
+  const retained = fresh && serviceNews.kind === "fetch-error";
+  if (!fresh || (serviceNews.kind !== "ready" && !retained)) {
     summary.textContent = serviceNews.kind === "loading" ? "更新中" : serviceNews.kind === "parse-error" ? "消息格式未能驗證" : serviceNews.kind === "fetch-error" ? "消息載入失敗" : "消息檢查已過期";
     const text = document.createElement("p");
     text.textContent = `${serviceNews.checkedAt ? `最近成功檢查：${newsCheckedTime(serviceNews.checkedAt)}（香港時間）。` : ""}消息未能讀取或檢查時間已過期；唔能夠據此判斷港鐵服務正常。請查看官方網站。`;
@@ -85,8 +87,9 @@ function renderServiceNews() {
   const related = active.some(notice=>favorites.items.some(item=>notice.lines.includes(item.line)));
   summary.textContent = active.length ? `${active.length} 則港鐵／鐵路相關通告${related ? " · 涉及收藏路線" : ""}` : serviceNews.total === 0 ? "來源暫未有通告" : "暫未見未完結的港鐵相關通告";
   if (serviceNews.rejected) summary.textContent = `部分消息未能驗證（${serviceNews.rejected}/${serviceNews.total} 則） · ${active.length ? summary.textContent : "未有可用的未完結鐵路通告"}`;
+  if (retained) summary.textContent = `更新失敗／可能過期 · ${summary.textContent}`;
   const checked = document.createElement("p");
-  checked.textContent = `檢查時間：${newsCheckedTime(serviceNews.checkedAt)}（香港時間）。未見通告唔代表全線正常；消息唔會改寫官方到站時間。`;
+  checked.textContent = `${retained ? "最近成功檢查" : "檢查時間"}：${newsCheckedTime(serviceNews.checkedAt)}（香港時間）。未見通告唔代表全線正常；消息唔會改寫官方到站時間。`;
   if (serviceNews.rejected) checked.textContent += `已略過 ${serviceNews.rejected} 則格式未能驗證的消息，保留其餘有效通告；來源資料不完整。`;
   list.appendChild(checked);
   serviceNews.notices.forEach(notice=>{
@@ -120,7 +123,7 @@ async function refreshServiceNews() {
     const parsed = parseTrafficNews(xml);
     if (token === newsToken && !controller.signal.aborted) serviceNews = {kind:"ready",...parsed,checkedAt:Date.now()};
   } catch {
-    if (token === newsToken) serviceNews = {kind:phase,notices:[],checkedAt:serviceNews.checkedAt};
+    if (token === newsToken) serviceNews = { ...serviceNews, kind: phase };
   } finally {
     clearTimeout(timeout);
     if (newsController === controller) newsController = null;

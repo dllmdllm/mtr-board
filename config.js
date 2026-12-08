@@ -202,6 +202,17 @@ const LINE_NAMES = {
   AEL: "機鐵",
   DRL: "迪士尼"
 };
+const TERMINUS_DIRECTIONS = new Map();
+for (const line of Object.keys(LINE_NAMES)) {
+  const stations = STATIONS.filter(station => station.line === line);
+  const reversed = line === "DRL";
+  TERMINUS_DIRECTIONS.set(`${line}-${stations[0].code}`, reversed ? "UP" : "DOWN");
+  TERMINUS_DIRECTIONS.set(`${line}-${stations.at(-1).code}`, reversed ? "DOWN" : "UP");
+}
+// These branches have a second terminus at the same end of the line.
+TERMINUS_DIRECTIONS.set("EAL-LOW", "UP");
+TERMINUS_DIRECTIONS.set("TKL-LHP", "UP");
+
 const DIR_OVERRIDE = {};
 const CP_POINTS = [
   { code: "LWS", name: "羅湖" },
@@ -210,6 +221,7 @@ const CP_POINTS = [
   { code: "SBC", name: "深圳灣" },
   { code: "HZM", name: "港珠澳大橋" },
   { code: "LMC", name: "落馬洲" },
+  { code: "HGP", name: "皇崗" },
   { code: "MKT", name: "文錦渡" },
   { code: "STK", name: "沙頭角" }
 ];

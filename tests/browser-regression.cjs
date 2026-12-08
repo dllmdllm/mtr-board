@@ -24,7 +24,7 @@ let browser;
       requests++;
       const url=new URL(route.request().url()),line=url.searchParams.get('line'),sta=url.searchParams.get('sta'),key=`${line}-${sta}`;
       if(mode==='hold' || mode==='oldline' && line==='EAL'){held.push(route);return;}
-      let data={status:1,data:{[key]:{curr_time:'2026-10-11 22:56:59',UP:[{time:'2026-10-11 23:00:53',dest:line==='KTL'?'TIK':'LOW',plat:'1',seq:1,route:line==='EAL'?'RAC':'',timetype:'D'}],DOWN:[]}}};
+      let data={status:1,data:{[key]:{curr_time:'2026-10-11 22:56:59',UP:[{time:'2026-10-11 23:00:53',dest:line==='KTL'?'TIK':'LOW',plat:'1',seq:1,route:line==='EAL'?'RAC':'',timeType:'D'}],DOWN:[]}}};
       if(mode==='alert')data={status:0,message:'LOW station is suspended <script>alert(1)</script>'};
       if(mode==='absence')data={status:1,isdelay:'Y',data:{[key]:{curr_time:'-',sys_time:'-'}}};
       if(mode==='http'){await route.fulfill({status:429,body:'rate limited'});return;}

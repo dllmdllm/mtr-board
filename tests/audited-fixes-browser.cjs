@@ -17,11 +17,17 @@ let browser;
   const context=await browser.newContext({viewport:{width:393,height:852},timezoneId:'Asia/Hong_Kong'});
   const page=await context.newPage(),errors=[];page.on('pageerror',error=>errors.push(error.message));
   await page.clock.setFixedTime(new Date(now));
-  let mode='ready',newsBody='<list/>';
+  let mode='ready',newsBody='<list/>',holdQueues=false;
+  const heldQueues=[];
   await page.route('**/getSchedule.php?**',route=>{
     const url=new URL(route.request().url()),line=url.searchParams.get('line'),key=`${line}-${url.searchParams.get('sta')}`;
+    if(mode==='http')return route.fulfill({status:503});
     if(mode==='alert')return route.fulfill({json:{status:0,message:'官方服務提示',url:'https://www.mtr.com.hk/service'}});
-    const entry={curr_time:'2026-10-11 22:56:59',DOWN:[{time:'2026-10-11 23:02:00',dest:'ADM',plat:'2',timetype:'D'}],UP:[{time:'2026-10-11 23:00:53',dest:'LOW',plat:'1',timetype:'A'}]};
+    const entry={curr_time:'2026-10-11 22:56:59',DOWN:[{time:'2026-10-11 23:02:00',dest:'ADM',plat:'2',timeType:'D'}],UP:[{time:'2026-10-11 23:00:53',dest:'LOW',plat:'1',timeType:'A'}]};
+    if(mode==='termini'){
+      if(key==='EAL-ADM')delete entry.DOWN;
+      if(key==='EAL-LOW')delete entry.UP;
+    }
     if(mode==='missing')delete entry.DOWN;
     if(mode==='malformed')entry.DOWN={};
     if(mode==='invalid')entry.DOWN=[{time:'-',plat:'2'}];
@@ -29,7 +35,11 @@ let browser;
     if(mode==='empty')entry.DOWN=[];
     return route.fulfill({json:{status:1,data:{[key]:entry}}});
   });
-  await page.route('**/mtr-board.dllm-0bb.workers.dev/**',route=>route.fulfill({json:{}}));
+  const queues={HGP:{arrQueue:99,depQueue:4}};
+  await page.route('**/mtr-board.dllm-0bb.workers.dev/**',route=>{
+    if(holdQueues){heldQueues.push(route);return;}
+    return route.fulfill({json:queues});
+  });
   await page.route('**/special_news/trafficnews.xml',route=>route.fulfill({contentType:'application/xml',body:newsBody}));
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
   await page.waitForFunction(()=>activeRefresh===null&&serviceNews.kind==='ready');
@@ -39,7 +49,8 @@ let browser;
   const refresh=async()=>{await page.evaluate(async()=>{scheduleCache.clear();await refreshAll();});};
   const adm=page.locator('.station-card[data-line="EAL"][data-code="ADM"]');
   const checkDirection=async(view)=>{
-    const target=view==='XFR'?adm.locator('.xfr-group').filter({has:page.locator('.xfr-header',{hasText:'東鐵'})}).first().locator('.xfr-col').first():adm.locator('[data-dir="DOWN"]');
+    const huh=page.locator('.station-card[data-line="EAL"][data-code="HUH"]');
+    const target=view==='XFR'?huh.locator('.xfr-group').filter({has:page.locator('.xfr-header',{hasText:'東鐵'})}).first().locator('.xfr-col').first():huh.locator('[data-dir="DOWN"]');
     for(const kind of ['missing','malformed','invalid','mixed']){
       mode=kind;await refresh();assert.equal(await target.isVisible(),true,`${view} ${kind} must remain visible`);
       assert.match(await target.innerText(),/此方向.*資料未提供/);assert.match(await page.locator('#last-update').innerText(),/部分/);
@@ -49,6 +60,28 @@ let browser;
     assert.doesNotMatch(await adm.textContent(),/資料未提供/);
     mode='ready';await refresh();
   };
+  const cp=page.locator('#cp-board');
+  await cp.getByRole('columnheader',{name:'皇崗'}).waitFor();
+  holdQueues=true;
+  await page.evaluate(()=>jsonCache.clear());
+  await page.clock.setFixedTime(new Date(now+10000));
+  await refresh();
+  await page.waitForFunction(()=>cpBoard.querySelector('caption')?.textContent==='讀取時間 22:56:59');
+  assert.equal(heldQueues.length,2);
+  holdQueues=false;
+  for(const route of heldQueues)await route.fulfill({json:queues});
+  await page.waitForFunction(()=>cpBoard.querySelector('caption')?.textContent==='讀取時間 22:57:09');
+  await page.clock.setFixedTime(new Date(now));
+  mode='termini';await refresh();
+  assert.equal(await adm.locator('[data-dir="DOWN"]').isVisible(),false);
+  const low=page.locator('.station-card[data-line="EAL"][data-code="LOW"]');
+  assert.equal(await low.locator('[data-dir="UP"]').isVisible(),false);
+  for(const card of [adm,low])assert.doesNotMatch(await card.textContent(),/資料未提供/);
+  assert.doesNotMatch(await page.locator('#last-update').innerText(),/部分/);
+  mode='http';await refresh();
+  assert.match(await adm.innerText(),/更新失敗/);
+  assert.equal(await adm.locator('.train-row[data-target]').count(),1);
+  assert.match(await page.locator('#last-update').innerText(),/部分/);
   await checkDirection('EAL');await choose('XFR');await checkDirection('XFR');await choose('EAL');
   // A timer tick, source heartbeat or another station's result must retain focused links.
   mode='alert';await refresh();await adm.locator('.service-link').first().focus();

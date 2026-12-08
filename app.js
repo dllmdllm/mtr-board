@@ -11,6 +11,8 @@ if (toggleGroup) {
 }
 let visibleCount = 4;
 let remaining = REFRESH_SECONDS;
+let rateLimitSeconds = 0;
+const MAX_BACKOFF_SECONDS = 120;
 const stationStates = new Map();
 const STALE_AFTER_MS = 90000;
 let activeRefresh = null;
@@ -163,6 +165,14 @@ function hongKongTime(ms) {
   return new Date(ms).toLocaleTimeString("zh-HK", { hour12: false, timeZone: "Asia/Hong_Kong" });
 }
 
+function scheduleClockOffset(response, key) {
+  const data = response.data;
+  const entry = data?.data?.[key];
+  const serverMs = [data?.sys_time, entry?.sys_time].map(parseTimeToMs).find(Number.isFinite)
+    ?? Date.parse(response.httpDate);
+  return Number.isFinite(serverMs) ? serverMs - response.responseAt : 0;
+}
+
 function classifySchedule(data, key, error, now = Date.now()) {
   if (error) return { kind: "error", text: typeof navigator !== "undefined" && navigator.onLine === false ? "離線，請檢查網絡" : "更新失敗，請重試" };
   if (!data) return { kind: "loading", text: "更新中" };
@@ -175,9 +185,13 @@ function classifySchedule(data, key, error, now = Date.now()) {
   if (now - sourceMs > STALE_AFTER_MS || sourceMs - now > STALE_AFTER_MS) return { kind: "stale", text: "資料已過期，請重試", sourceMs };
   const validTrains = trains => (Array.isArray(trains) ? trains : []).filter(t => t && Number.isFinite(parseTimeToMs(t.time)));
   const down = validTrains(entry.DOWN), up = validTrains(entry.UP);
-  const downUnavailable = !Array.isArray(entry.DOWN) || down.length !== entry.DOWN.length;
-  const upUnavailable = !Array.isArray(entry.UP) || up.length !== entry.UP.length;
-  return { kind: "ready", sourceMs, down, up, downUnavailable, upUnavailable, text: data.isdelay === "Y" ? "列車延誤" : "" };
+  const terminusDirection = TERMINUS_DIRECTIONS.get(key);
+  const downHidden = terminusDirection === "DOWN" && !Object.hasOwn(entry, "DOWN");
+  const upHidden = terminusDirection === "UP" && !Object.hasOwn(entry, "UP");
+  const downUnavailable = !downHidden && (!Array.isArray(entry.DOWN) || down.length !== entry.DOWN.length);
+  const upUnavailable = !upHidden && (!Array.isArray(entry.UP) || up.length !== entry.UP.length);
+  return { kind: "ready", sourceMs, down, up, downHidden, upHidden, downUnavailable, upUnavailable,
+    text: data.isdelay === "Y" ? "列車延誤" : "" };
 }
 
 function formatCountdown(sec, timeType) {
@@ -187,7 +201,7 @@ function formatCountdown(sec, timeType) {
   return `${mins} 分`;
 }
 
-function trainRow(train, key, showPlatformLabel = false) {
+function trainRow(train, key, showPlatformLabel = false, clockOffset = 0) {
   const row = document.createElement("div");
   row.className = "train-row";
   if (!train) {
@@ -198,15 +212,17 @@ function trainRow(train, key, showPlatformLabel = false) {
     return row;
   }
   const destName = CODE_TO_NAME.get(train.dest) || train.dest || "--";
-  const mins = formatCountdown(Math.floor((computeTargetMs(train) - Date.now()) / 1000), train.timetype);
+  const timeType = train.timeType ?? train.timetype;
+  const mins = formatCountdown(Math.floor((computeTargetMs(train) - Date.now() - clockOffset) / 1000), timeType);
   const route = train.route === "RAC" ? "（經馬場）" : "";
-  const event = train.timetype === "D" ? "開出" : train.timetype === "A" ? "到站" : "時間";
+  const event = timeType === "D" ? "開出" : timeType === "A" ? "到站" : "時間";
   const plat = train.plat ?? "--";
   const time = train.time ?? "--";
   const color = colorForPlat(plat);
   if (color) row.style.setProperty("--platform-color", color);
   row.dataset.key = key;
-  row.dataset.timeType = train.timetype || "";
+  row.dataset.timeType = timeType || "";
+  row.dataset.clockOffset = String(clockOffset);
   const targetMs = computeTargetMs(train);
   if (!Number.isNaN(targetMs)) row.dataset.target = String(targetMs);
   row.title = `P${plat} | 預計${event} ${time}（香港時間）${route}；時間已過不代表已到站或已開出`;
@@ -221,7 +237,7 @@ function updateRowCountdown(row) {
   if (row.dataset.status) return;
   const targetMs = Number(row.dataset.target);
   if (!targetMs) return;
-  const remainingSec = Math.floor((targetMs - Date.now()) / 1000);
+  const remainingSec = Math.floor((targetMs - Date.now() - Number(row.dataset.clockOffset || 0)) / 1000);
   const minsEl = row.querySelector(".train-mins");
   const label = formatCountdown(remainingSec, row.dataset.timeType);
   const shouldBlink = remainingSec >= 0 && remainingSec <= 59;
@@ -295,29 +311,48 @@ function showControlPointError() {
   `;
 }
 
-function renderControlPoints(residentData, visitorData) {
+function isQueueValue(value) {
+  return [0, 1, 2, 4, 99].includes(value);
+}
+
+function renderControlPoints(residentData, visitorData, fetchedAt) {
   if (!cpBoard) return;
   if (residentData === null && visitorData === null) {
     showControlPointError();
     return;
   }
-  const visiblePoints = CP_POINTS.filter(point => {
-    const r = residentData?.[point.code];
-    const v = visitorData?.[point.code];
-    const values = [
-      r?.arrQueue, r?.depQueue, v?.arrQueue, v?.depQueue
-    ];
-    return values.some(vv => vv === 0 || vv === 1 || vv === 2);
-  });
-  if (visiblePoints.length === 0) {
-    cpBoard.innerHTML = "";
+  const notes = [];
+  const available = new Set();
+  const expected = new Set(CP_POINTS.map(point => point.code));
+  for (const [label, data] of [["居民", residentData], ["旅客", visitorData]]) {
+    if (data === null) {
+      notes.push(`${label}資料載入失敗`);
+      continue;
+    }
+    const isObject = data && typeof data === "object" && !Array.isArray(data);
+    const codes = isObject ? Object.keys(data) : [];
+    const missing = CP_POINTS.filter(point => !codes.includes(point.code));
+    const unknown = codes.filter(code => !expected.has(code));
+    const validEntry = entry => isQueueValue(entry?.arrQueue) && isQueueValue(entry?.depQueue);
+    if (!codes.length || codes.some(code => !validEntry(data[code]))) notes.push(`${label}資料格式未能驗證`);
+    if (missing.length) notes.push(`${label}資料缺少 ${missing.map(point => point.name).join("、")}`);
+    if (unknown.length) notes.push(`${label}資料包含未知管制站 ${unknown.join("、")}`);
+    for (const code of codes) {
+      if (isQueueValue(data[code]?.arrQueue) || isQueueValue(data[code]?.depQueue)) available.add(code);
+    }
+  }
+  const visiblePoints = CP_POINTS.filter(point => available.has(point.code));
+  const status = notes.length ? `<p class="cp-error-msg">${escapeHtml(notes.join("；"))}</p>` : "";
+  const readTime = Number.isFinite(fetchedAt) ? `讀取時間 ${hongKongTime(fetchedAt)}` : "";
+  if (!visiblePoints.length) {
+    cpBoard.innerHTML = `<div class="cp-card cp-error">${status || '<p class="cp-error-msg">資料格式未能驗證</p>'}${readTime}</div>`;
     return;
   }
-  const makeRowFiltered = (label, data) => {
+  const makeRow = (label, data) => {
     const cells = visiblePoints.map(point => {
       const entry = data?.[point.code];
-      const arr = entry?.arrQueue ?? "--";
-      const dep = entry?.depQueue ?? "--";
+      const arr = isQueueValue(entry?.arrQueue) ? entry.arrQueue : "--";
+      const dep = isQueueValue(entry?.depQueue) ? entry.depQueue : "--";
       const dotA = queueDotClass(arr);
       const dotD = queueDotClass(dep);
       return `
@@ -333,8 +368,8 @@ function renderControlPoints(residentData, visitorData) {
     `;
   };
   const rows = [
-    makeRowFiltered("居民", residentData),
-    makeRowFiltered("旅客", visitorData)
+    makeRow("居民", residentData),
+    makeRow("旅客", visitorData)
   ].join("");
   cpBoard.innerHTML = `
     <div class="cp-card">
@@ -347,7 +382,7 @@ function renderControlPoints(residentData, visitorData) {
         <span class="cp-legend-item"><span class="cp-dot gray"></span>非服務時間</span>
       </div>
       <table class="cp-table">
-      <caption>檢查時間 ${hongKongTime(Date.now())}${residentData === null || visitorData === null ? "（部分資料載入失敗）" : ""}</caption>
+      <caption>${readTime}</caption>
         <thead>
           <tr>
             <th rowspan="2"></th>
@@ -359,30 +394,50 @@ function renderControlPoints(residentData, visitorData) {
         </thead>
         <tbody>${rows}</tbody>
       </table>
+      ${status}
     </div>
   `;
+}
+
+function stationScheduleState(saved, key, now = Date.now()) {
+  const clockOffset = saved?.clockOffset ?? 0;
+  const state = classifySchedule(saved?.data, key, null, now + clockOffset);
+  if (!saved?.error) return { ...state, clockOffset };
+  if (state.kind === "ready" && now - saved.fetchedAt <= STALE_AFTER_MS) {
+    return { ...state, clockOffset, refreshFailed: true };
+  }
+  return classifySchedule(null, key, saved.error, now + clockOffset);
 }
 
 function renderSchedules() {
   visibleRows = [];
   const readyTimes = [];
+  nextScheduleExpiry = Infinity;
   let incomplete = false;
   visibleCards.forEach(card => {
     const { line, code, name } = card.dataset;
     const lines = !showingFavorites && activeLine === "XFR" ? INTERCHANGE_LINES[name] || [line] : [line];
     const states = lines.map(lineKey => {
       const key = `${lineKey}-${code}`, saved = stationStates.get(key);
-      const state = classifySchedule(saved?.data, key, saved?.error);
-      if (state.kind === "ready") readyTimes.push(state.sourceMs);
-      if (state.kind !== "ready" || state.downUnavailable || state.upUnavailable) incomplete = true;
+      const state = stationScheduleState(saved, key);
+      if (state.kind === "ready") {
+        readyTimes.push(state.sourceMs);
+        nextScheduleExpiry = Math.min(nextScheduleExpiry, state.sourceMs - state.clockOffset + STALE_AFTER_MS + 1);
+        if (state.refreshFailed) nextScheduleExpiry = Math.min(nextScheduleExpiry, saved.fetchedAt + STALE_AFTER_MS + 1);
+      }
+      if (state.kind !== "ready" || state.downUnavailable || state.upUnavailable || state.refreshFailed) incomplete = true;
       return state;
     });
     // Source heartbeats update the header, but unchanged content keeps its DOM and focus.
     const signature = JSON.stringify([showingFavorites, activeLine === "XFR", visibleCount,
-      states.map(({sourceMs, ...content}) => content)]);
+      states.map(({sourceMs, clockOffset, ...content}) => content)]);
     if (signature === card._scheduleSignature) {
       card.style.display = card._scheduleDisplay;
-      visibleRows.push(...card.querySelectorAll(".train-row[data-target]"));
+      card.querySelectorAll(".train-row[data-target]").forEach(row => {
+        const lineIndex = lines.indexOf(row.dataset.key.split("-")[0]);
+        row.dataset.clockOffset = String(states[lineIndex].clockOffset);
+        visibleRows.push(row);
+      });
       return;
     }
     card._scheduleSignature = signature;
@@ -426,30 +481,34 @@ function renderSchedules() {
         else up.appendChild(statusRow(state.text, state.url));
         return;
       }
-      if (state.text) down.appendChild(statusRow(state.text, state.url));
+      const statusList = state.downHidden ? up : down;
+      if (state.text) statusList.appendChild(statusRow(state.text, state.url));
+      if (state.refreshFailed) statusList.appendChild(statusRow("更新失敗，顯示上次資料"));
       const addTrains = (list, trains, dir) => {
         const unavailable = dir === "DOWN" ? state.downUnavailable : state.upUnavailable;
         if (unavailable) list.appendChild(statusRow(trains.length ? "此方向部分資料未提供" : "此方向資料未提供"));
         else if (!trains.length) list.appendChild(statusRow("暫無班次"));
         trains.slice(0, visibleCount).forEach(train => {
           // Each row reads its own exact ETA; no countdown state survives replacement.
-          const row = trainRow(train, `${key}-${dir}-${train.time}-${train.dest}-${train.plat}`, !!showingFavorites);
+          const row = trainRow(train, `${key}-${dir}-${train.time}-${train.dest}-${train.plat}`, !!showingFavorites, state.clockOffset);
           list.appendChild(row); visibleRows.push(row);
         });
       };
-      addTrains(down, state.down, "DOWN");
-      addTrains(up, state.up, "UP");
+      const transfer = !showingFavorites && activeLine === "XFR";
+      if (state.downHidden) (transfer ? down : downCol).style.display = "none";
+      else addTrains(down, state.down, "DOWN");
+      if (state.upHidden) (transfer ? up : upCol).style.display = "none";
+      else addTrains(up, state.up, "UP");
       if (!showingFavorites && state.down.length && !state.up.length && !state.upUnavailable) {
         if (!showingFavorites && activeLine === "XFR") up.style.display = "none"; else upCol.style.display = "none";
-      } else if (!showingFavorites && state.up.length && !state.down.length && !state.text && !state.downUnavailable) {
+      } else if (!showingFavorites && state.up.length && !state.down.length && !state.text && !state.refreshFailed && !state.downUnavailable) {
         if (activeLine === "XFR") down.style.display = "none"; else downCol.style.display = "none";
       }
-      if (!showingFavorites && lineKey === "EAL" && code === "RAC" && !state.down.length && !state.up.length && !state.downUnavailable && !state.upUnavailable) card.style.display = "none";
+      if (!showingFavorites && lineKey === "EAL" && code === "RAC" && !state.down.length && !state.up.length && !state.downUnavailable && !state.upUnavailable && !state.refreshFailed) card.style.display = "none";
     });
     card._scheduleDisplay = card.style.display;
   });
   const oldest = readyTimes.length ? Math.min(...readyTimes) : null;
-  nextScheduleExpiry = readyTimes.length ? Math.min(...readyTimes) + STALE_AFTER_MS + 1 : Infinity;
   lastUpdate.textContent = oldest === null ? (incomplete ? "資料未更新" : "--:--:--") : `${incomplete ? "部分 " : ""}${hongKongTime(oldest)}`;
   lastUpdate.title = "目前可用列車資料的最早來源時間（香港時間）；口岸資料獨立更新";
   updateAllRows();
@@ -475,28 +534,46 @@ async function refreshAll() {
   board.classList.add("is-refreshing");
   renderSchedules();
   if (line === "EAL" && !showingFavorites) {
-    if (cpBoard) cpBoard.textContent = "口岸資料更新中";
     queueController = new AbortController();
     const queueSignal = queueController.signal;
     fetchControlPointQueues(queueSignal).then(queues => {
       if (token !== refreshToken || queueSignal.aborted) return;
-      renderControlPoints(queues.residentData, queues.visitorData);
+      const feeds = [queues.resident, queues.visitor].filter(Boolean);
+      const fetchedAt = Math.min(...feeds.map(feed => feed.fetchedAt));
+      renderControlPoints(queues.resident ? queues.resident.data : null,
+        queues.visitor ? queues.visitor.data : null, fetchedAt);
     }).catch(() => { if (token === refreshToken && !queueSignal.aborted) showControlPointError(); });
   }
   const job = { line, view, controller, promise: null };
   activeRefresh = job;
+  const transfer = line === "XFR" && !showingFavorites;
+  let rateLimitError;
+  let hadResponse = false;
   job.promise = runLimited([...requestItems.values()], async item => {
     if (controller.signal.aborted) return;
-    let data, error;
-    try { data = await fetchStationSchedule(item.line, item.code, controller.signal); }
-    catch (err) { error = err; }
+    let response, error;
+    try {
+      if (rateLimitError) throw rateLimitError;
+      response = await fetchStationSchedule(item.line, item.code, controller.signal,
+        transfer ? TRANSFER_CACHE_MS : SCHEDULE_CACHE_MS);
+    } catch (err) { error = err; }
     if (token !== refreshToken || controller.signal.aborted) return;
-    stationStates.set(item.key, { data, error });
+    if (error) {
+      if (error.status === 429) rateLimitError = error;
+      stationStates.set(item.key, { ...stationStates.get(item.key), error });
+    } else {
+      if (response.fromCache && stationStates.has(item.key)) return;
+      hadResponse ||= !response.fromCache;
+      stationStates.set(item.key, { data: response.data, fetchedAt: response.fetchedAt,
+        clockOffset: scheduleClockOffset(response, item.key) });
+    }
     renderSchedules();
   }).finally(() => {
     if (activeRefresh !== job) return;
     activeRefresh = null;
-    remaining = REFRESH_SECONDS;
+    if (rateLimitError) rateLimitSeconds = Math.min(MAX_BACKOFF_SECONDS, (rateLimitSeconds || REFRESH_SECONDS) * 2);
+    else if (hadResponse) rateLimitSeconds = 0;
+    remaining = rateLimitSeconds || REFRESH_SECONDS;
     countdownEl.textContent = remaining;
     board.classList.remove("is-refreshing");
   });
@@ -565,7 +642,7 @@ document.addEventListener("visibilitychange", () => {
     activeRefresh = null;
     return;
   }
-  remaining = REFRESH_SECONDS;
+  remaining = rateLimitSeconds || REFRESH_SECONDS;
   countdownEl.textContent = remaining;
   startRefreshTimer();
   refreshAll();

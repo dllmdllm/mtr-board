@@ -103,7 +103,8 @@ test('direction missing or malformed is distinct from explicitly empty service',
   const c=runtime(),partial=structuredClone(fixture);
   assert.equal(c.classifySchedule(partial,'EAL-ADM',null,now).downUnavailable,false);
   delete partial.data['EAL-ADM'].DOWN;
-  assert.equal(c.classifySchedule(partial,'EAL-ADM',null,now).downUnavailable,true);
+  assert.equal(c.classifySchedule(partial,'EAL-ADM',null,now).downUnavailable,false);
+  assert.equal(c.classifySchedule(partial,'EAL-ADM',null,now).downHidden,true);
   partial.data['EAL-ADM'].DOWN=[{time:'-',plat:'4'}];
   assert.equal(c.classifySchedule(partial,'EAL-ADM',null,now).downUnavailable,true);
   partial.data['EAL-ADM'].DOWN.push({time:'2026-10-11 23:00:53',plat:'4'});
@@ -167,4 +168,116 @@ test('mobile management defaults closed with favorites and keeps empty setup and
   media.matches=false;change();assert.equal(menu.open,true);c.collapseMobileMenu();assert.equal(menu.open,true);
   media.matches=true;change();assert.equal(menu.open,false);
   vm.runInContext('favorites.items=[]',c);c.updateMenuLabel();assert.equal(menu.open,true);assert.match(label.textContent,/新增/);
+});
+test('omitted terminus directions are inapplicable but an equivalent mid-line omission is partial',()=>{
+  const c=runtime();
+  for(const [key,dir,hidden,unavailable] of [
+    ['EAL-ADM','UP','downHidden','downUnavailable'],
+    ['EAL-LOW','DOWN','upHidden','upUnavailable'],
+    ['EAL-FAN','UP','downHidden','downUnavailable']
+  ]){
+    const data={status:1,data:{[key]:{curr_time:'2026-10-11 22:56:59',[dir]:[]}}};
+    const state=c.classifySchedule(data,key,null,now);
+    assert.equal(state.kind,'ready');
+    assert.equal(state[hidden],key!=='EAL-FAN');
+    assert.equal(state[unavailable],key==='EAL-FAN');
+  }
+});
+test('live timeType controls both estimate hints and countdown labels',()=>{
+  const c=runtime({Date:class extends Date{static now(){return now}}});
+  c.document.createElement=()=>({dataset:{},style:{setProperty(){}}});
+  for(const [timeType,event,label] of [['A','到站','將到'],['D','開出','將開']]){
+    const row=c.trainRow({time:'2026-10-11 22:57:29',timeType,dest:'LOW',plat:'1'},'EAL-ADM');
+    assert.equal(row.dataset.timeType,timeType);
+    assert.match(row.innerHTML,new RegExp(label));
+    assert.match(row.title,new RegExp(event));
+  }
+});
+test('border queues show Huanggang, absent and unknown codes, and validate all-state payloads',()=>{
+  const c=runtime(),panel=c.document.getElementById('cp-board');
+  c.renderControlPoints({HGP:{arrQueue:0,depQueue:1},'<unknown>':{arrQueue:0,depQueue:0}},null,now);
+  assert.match(panel.innerHTML,/皇崗/);
+  assert.match(panel.innerHTML,/缺少.*落馬洲/);
+  assert.match(panel.innerHTML,/未知管制站 &lt;unknown&gt;/);
+  assert.match(panel.innerHTML,/讀取時間 22:56:59/);
+  for(const [value,label] of [[99,'非服務時間'],[4,'系統維護']]){
+    const data=vm.runInContext('CP_POINTS.map(point=>point.code)',c)
+      .reduce((result,code)=>({...result,[code]:{arrQueue:value,depQueue:value}}),{});
+    c.renderControlPoints(data,data);
+    assert.match(panel.innerHTML,new RegExp(`aria-label="${label}"`));
+  }
+  for(const data of [{},{HGP:{arrQueue:'0',depQueue:'99'}}]){
+    c.renderControlPoints(data,data);
+    assert.match(panel.innerHTML,/資料格式未能驗證/);
+  }
+});
+test('border queue cache preserves original response completion time',async()=>{
+  let current=now,requests=0;
+  const c=runtime({
+    Date:class extends Date{static now(){return current}},
+    fetch:async()=>({ok:true,json:async()=>{requests++;current+=100;return {}}})
+  });
+  const first=await c.fetchControlPointQueues();
+  current+=10000;
+  const cached=await c.fetchControlPointQueues();
+  assert.equal(cached.resident.fetchedAt,first.resident.fetchedAt);
+  assert.equal(cached.visitor.fetchedAt,first.visitor.fetchedAt);
+  assert.equal(requests,2);
+});
+test('server time corrects schedule freshness and row countdown in both clock skew directions',()=>{
+  for(const skew of [-120000,120000]){
+    const c=runtime({Date:class extends Date{static now(){return now+skew}}});
+    const data={...fixture,sys_time:'2026-10-11 22:56:59'};
+    for(const response of [{data},{data:fixture,httpDate:new Date(now).toUTCString()}]){
+      const clockOffset=c.scheduleClockOffset({...response,responseAt:now+skew},'EAL-ADM');
+      assert.equal(clockOffset,-skew);
+      const saved={data,clockOffset};
+      assert.equal(c.stationScheduleState(saved,'EAL-ADM').kind,'ready');
+      const label={classList:{toggle(){}}};
+      c.updateRowCountdown({dataset:{target:String(now+30000),timeType:'A',clockOffset:String(clockOffset)},querySelector:()=>label});
+      assert.equal(label.textContent,'將到');
+      assert.equal(c.stationScheduleState(saved,'EAL-ADM',now+skew+90001).kind,'stale');
+    }
+  }
+});
+test('refresh retains a recent timetable after failures and backs off on HTTP 429',async()=>{
+  let current=now,status=200;
+  const c=runtime({
+    Date:class extends Date{static now(){return current}},
+    fetch:async()=>({ok:status===200,status,json:async()=>fixture})
+  });
+  c.renderSchedules=()=>{};
+  vm.runInContext(`activeLine='EAL';showingFavorites=true;
+    board.classList.add=board.classList.remove=()=>{};
+    visibleCards=[{dataset:{line:'EAL',code:'ADM',name:'金鐘'}}];`,c);
+  const state=()=>vm.runInContext("stationScheduleState(stationStates.get('EAL-ADM'),'EAL-ADM')",c);
+  await c.refreshAll();
+  current+=15000;status=503;await c.refreshAll();
+  assert.equal(state().up.length,1);
+  assert.equal(state().refreshFailed,true);
+  status=429;
+  for(const expected of [30,60,120,120]){
+    await c.refreshAll();
+    assert.equal(vm.runInContext('remaining',c),expected);
+  }
+  current=now+90001;
+  assert.match(state().text,/更新失敗/);
+  status=200;await c.refreshAll();
+  assert.equal(vm.runInContext('remaining',c),15);
+});
+test('transfer requests reuse station responses across refresh cycles',async()=>{
+  let current=now,requests=0;
+  const c=runtime({
+    Date:class extends Date{static now(){return current}},
+    fetch:async()=>{requests++;return {ok:true,json:async()=>fixture}}
+  });
+  await c.fetchStationSchedule('EAL','ADM');
+  current+=15000;
+  for(let i=0;i<3;i++){
+    await vm.runInContext("fetchStationSchedule('EAL','ADM',undefined,TRANSFER_CACHE_MS)",c);
+    current+=15000;
+  }
+  assert.equal(requests,1);
+  await vm.runInContext("fetchStationSchedule('EAL','ADM',undefined,TRANSFER_CACHE_MS)",c);
+  assert.equal(requests,2);
 });
